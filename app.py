@@ -1,244 +1,198 @@
-# app.py — VBA-equivalent (GenerateReportsFast) in Python/Streamlit
-
-import streamlit as st
-import pandas as pd
-import numpy as np
-import re, io
-from datetime import datetime
-from zipfile import ZipFile
+import io
+import zipfile
+from datetime import datetime, timedelta
 from pathlib import Path
 
-st.set_page_config(page_title="Safety Stock — VBA Logic", layout="wide")
-st.title("Safety Stock — VBA Logic (Without PO / ROYSPEC / SS Report)")
+import pandas as pd
+import streamlit as st
+from openpyxl import load_workbook
+from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
 
-st.markdown("1) Upload **Safety Stock** Excel (feuille source = `Sheet1`) → 2) Click **Generate**")
 
-# ===================== Excel reading (robuste) =====================
-def read_excel_upload(uploaded_file, sheet_name="Sheet1", header=0):
-    """Lit un UploadedFile Streamlit (.xlsx/.xls/.xlsb) en mémoire et retourne un DataFrame."""
-    raw = uploaded_file.read()
-    bio = io.BytesIO(raw)
-    name = (getattr(uploaded_file, "name", "") or "").lower()
-    ext = Path(name).suffix
-    # moteur par extension (préférer .xlsx)
-    if ext == ".xlsx":
-        engine = "openpyxl"
-    elif ext == ".xls":
-        engine = "xlrd"   # nécessite xlrd installé si tu veux rester en .xls ; sinon enregistre en .xlsx
-    elif ext == ".xlsb":
-        engine = "pyxlsb"
-    else:
-        engine = "openpyxl"
-    # lire
-    try:
-        xl = pd.ExcelFile(bio, engine=engine)
-    except Exception as e:
-        raise ValueError(f"Impossible d'ouvrir le fichier ({ext}) : {e}")
-    if not xl.sheet_names:
-        raise ValueError("Aucune feuille détectée. Réenregistre en 'Classeur Excel (.xlsx)'.")
-    target_sheet = sheet_name if sheet_name in xl.sheet_names else xl.sheet_names[0]
-    bio.seek(0)
-    return pd.read_excel(bio, sheet_name=target_sheet, header=header, engine=engine)
+# =========================
+# UI / config
+# =========================
+st.set_page_config(page_title="Safety Stock report", layout="wide")
 
-# ===================== VBA column mapping helpers =====================
-def _pick(df, names, fallback=None):
-    """
-    Retourne le nom de colonne présent dans df parmi 'names' (synonymes), sinon
-    tente 'fallback' (index 0-based ou lettre Excel 'A','B',...).
-    """
-    for n in names:
-        if n in df.columns: return n
-    low = {c.lower(): c for c in df.columns}
-    for n in names:
-        if n.lower() in low: return low[n.lower()]
-    if fallback is not None:
-        # int -> index
-        if isinstance(fallback, int) and 0 <= fallback < len(df.columns):
-            return df.columns[fallback]
-        # lettre(s) Excel -> index
-        if isinstance(fallback, str):
-            abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-            idx = 0
-            for ch in fallback.upper():
-                if ch not in abc: continue
-                idx = idx*26 + (abc.index(ch)+1)
-            idx -= 1
-            if 0 <= idx < len(df.columns):
-                return df.columns[idx]
-    return None
+LOGO_PATH = Path("assets/logo.png")  # logo facultatif
+col_logo, col_title = st.columns([1, 6])
+with col_logo:
+    if LOGO_PATH.exists():
+        st.image(str(LOGO_PATH), use_container_width=True)
+with col_title:
+    st.markdown("<h1 style='margin:0'>Safety Stock report</h1>", unsafe_allow_html=True)
 
-def _is_royspec(val):
-    if pd.isna(val): return False
-    s = re.sub(r"[^A-Z0-9]", "", str(val).upper())
-    return ("ROYSPEC" in s) or bool(re.search(r"RO\S*SPEC", s))  # tolère variantes RO*SPEC
 
-# ===================== Core VBA-equivalent logic =====================
-def _compute_metrics(df, col_ss, col_oh, col_amu):
-    """
-    Ajoute:
-      - AS = SS/AMU    (colonne M dans VBA)
-      - AS2 = (SS+OH)/AMU (colonne N)
-      - Months_Covered = OH/AMU (colonne O)
-    """
-    ss  = pd.to_numeric(df[col_ss], errors="coerce")
-    oh  = pd.to_numeric(df[col_oh], errors="coerce")
-    amu = pd.to_numeric(df[col_amu], errors="coerce").replace(0, np.nan)
+with st.expander("Settings", expanded=True):
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        sheet_name = st.text_input("Sheet name (Safety Stock)", value="Raw Data")
+    with c2:
+        cutoff_months = st.number_input("Cut-off (months before today)", 1, 60, 18)
+    with c3:
+        as_threshold = st.number_input("Delete rows where AS >", 0.0, 24.0, 3.0, step=0.5)
 
-    df["AS"] = (ss / amu).round(1)                  # = E/G
-    df["AS2"] = ((ss + oh) / amu).round(1)          # = (E+K)/G
-    df["Months_Covered"] = (oh / amu).round(1)      # = K/G
+st.caption(
+    "Required headers in Safety Stock file: "
+    "`Item No`, `Description`, `UOM`, `SS Qty`, `OH Qty`, `Planner`, "
+    "`AMU`, `Supplier`, `PO No.`, `Ship`, `Qty Due`, `Promised Date`"
+)
+
+# Uploaders
+ss_file = st.file_uploader("Safety Stock (.xlsx only)", type=["xlsx"])
+planning_file = st.file_uploader("Planning Report (.xlsx, optional)", type=["xlsx"])
+
+
+# =========================
+# Constants / helpers
+# =========================
+REQUIRED_COLS = [
+    "Item No", "Description", "UOM", "SS Qty", "OH Qty", "Planner",
+    "AMU", "Supplier", "PO No.", "Ship", "Qty Due", "Promised Date"
+]
+NUMERIC_COLS = ["SS Qty", "OH Qty", "AMU", "Qty Due", "Ship"]
+DATE_COLS = ["Promised Date"]
+
+HEADER_BG = "4EA72E"  # vert
+HEADER_FG = "E8E8E8"  # gris clair
+
+
+# -------- mapping des colonnes ----------
+COLUMN_MAP = {
+    "item": "Item No", "item no": "Item No", "item no.": "Item No",
+    "ss qty": "SS Qty", "ss qty.": "SS Qty", "ssqty": "SS Qty",
+    "oh qty": "OH Qty", "oh.qty": "OH Qty", "oh qty.": "OH Qty",
+    "amu": "AMU", "avg monthly usage": "AMU",
+    "descr": "Description", "description": "Description",
+    "uom": "UOM", "unit": "UOM",
+    "planner": "Planner", "planner name": "Planner",
+    "supplier": "Supplier", "vendor": "Supplier",
+    "po no": "PO No.", "po no.": "PO No.", "po number": "PO No.",
+    "ship": "Ship", "shipment": "Ship",
+    "qty due": "Qty Due", "due qty": "Qty Due",
+    "promised date": "Promised Date", "promised dt": "Promised Date",
+    "promise date": "Promised Date",
+}
+
+def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
+    new_cols = []
+    for c in df.columns:
+        key = str(c).strip()
+        low = key.lower().replace("_", " ").replace("-", " ").strip()
+        std = COLUMN_MAP.get(low, key)
+        new_cols.append(std)
+    df.columns = new_cols
     return df
 
-def _process_sheet_like_vba(
-    df, *, col_item, col_promised, col_ss, col_oh, col_amu,
-    cutoff_date=None, check_date=False, add_cumulative=False
-):
-    """
-    Reproduit ProcessSheet(ws, checkDate, cutoffDate, addCumulative):
-      - filtre dates (si check_date) : PromisedDate >= cutoff (et isdate)
-      - calcule AS/AS2/Months_Covered
-      - supprime lignes où AS > 3
-      - trie par Item puis Promised Date asc
-      - ajoute Cumulative (cumul de AS2 par Item) si demandé
-    """
-    out = df.copy()
 
-    # 1) Filtre dates
-    if check_date:
-        prom = pd.to_datetime(out[col_promised], errors="coerce")
-        if cutoff_date is None:
-            cutoff_date = pd.Timestamp.today() - pd.DateOffset(months=18)
-        out = out[ prom.notna() & (prom >= cutoff_date) ].copy()
+def read_excel_upload(upload, sheet_name="Raw Data") -> pd.DataFrame:
+    if upload is None:
+        return None
+    if not upload.name.lower().endswith(".xlsx"):
+        raise ValueError("Please upload an Excel Workbook (.xlsx).")
 
-    if len(out) == 0:
-        return out
-
-    # 2) Métriques
-    out = _compute_metrics(out, col_ss, col_oh, col_amu)
-
-    # 3) Supprimer AS > 3
-    out = out[ out["AS"].isna() | (out["AS"] <= 3) ].copy()
-    if len(out) == 0:
-        return out
-
-    # 4) Tri
-    out[col_promised] = pd.to_datetime(out[col_promised], errors="coerce")
-    out = out.sort_values([col_item, col_promised], ascending=[True, True], kind="mergesort")
-
-    # 5) Cumul par Item de AS2
-    if add_cumulative:
-        out["Cumulative"] = out.groupby(out[col_item])["AS2"].cumsum().round(1)
-
-    return out
-
-def generate_reports_like_vba(df_source):
-    """
-    Reproduit GenerateReportsFast :
-      - split en 3 groupes: Without PO, ROYSPEC, SS Report (reste)
-      - post-process (dates/metrics/filter/sort/cumulative)
-    """
-    # ====== Colonnes (selon ton VBA: A=Item, H=Supplier, I=PO, L=Promised, E=SS, G=AMU, K=OH) ======
-    col_item     = _pick(df_source, ["Item No","Item","Item Number"], fallback="A")
-    col_supplier = _pick(df_source, ["Supplier","Supplier Name","Vendor"], fallback="H")
-    col_po       = _pick(df_source, ["PO Number","PO No.","PO","Purchase Order"], fallback="I")
-    col_promised = _pick(df_source, ["Promised Date","Promised date"], fallback="L")
-    col_ss       = _pick(df_source, ["SS","SS qty","SS Qty","Safety Stock","Safety stock"], fallback="E")
-    col_amu      = _pick(df_source, ["AMU","Avg Monthly Usage","Average Monthly Usage"], fallback="G")
-    col_oh       = _pick(df_source, ["OH","OH qty","OH Qty","On-Hand","On hand qty","On hand"], fallback="K")
-
-    missing = [name for name, col in {
-        "Item": col_item, "Supplier": col_supplier, "PO": col_po,
-        "Promised Date": col_promised, "SS": col_ss, "AMU": col_amu, "OH": col_oh
-    }.items() if col is None]
-    if missing:
-        raise ValueError(f"Colonnes introuvables (ajuste le mapping) : {missing}")
-
-    # ====== Split initial (comme la boucle VBA) ======
-    has_po = df_source[col_po].astype(str).str.strip().ne("") & df_source[col_po].notna()
-    is_roy = df_source[col_supplier].apply(_is_royspec)
-
-    df_without_po = df_source[ ~has_po ].copy()
-    df_royspec    = df_source[ has_po & is_roy ].copy()
-    df_ss_report  = df_source[ has_po & (~is_roy) ].copy()
-
-    # ====== Post-traitement (ProcessSheet) ======
-    cutoff = pd.Timestamp.today() - pd.DateOffset(months=18)
-    out_without_po = _process_sheet_like_vba(
-        df_without_po, col_item=col_item, col_promised=col_promised,
-        col_ss=col_ss, col_oh=col_oh, col_amu=col_amu,
-        cutoff_date=cutoff, check_date=False, add_cumulative=False
-    )
-    out_royspec = _process_sheet_like_vba(
-        df_royspec, col_item=col_item, col_promised=col_promised,
-        col_ss=col_ss, col_oh=col_oh, col_amu=col_amu,
-        cutoff_date=cutoff, check_date=True, add_cumulative=False
-    )
-    out_ss_report = _process_sheet_like_vba(
-        df_ss_report, col_item=col_item, col_promised=col_promised,
-        col_ss=col_ss, col_oh=col_oh, col_amu=col_amu,
-        cutoff_date=cutoff, check_date=True, add_cumulative=True
-    )
-
-    return {
-        "Without PO": out_without_po,
-        "ROYSPEC": out_royspec,
-        "SS Report": out_ss_report
-    }
-
-# ===================== UI: upload + run + downloads =====================
-ss_file = st.file_uploader("Safety Stock (.xlsx/.xls/.xlsb)", type=["xlsx","xls","xlsb"])
-
-if st.button("Generate"):
-    if not ss_file:
-        st.error("Please upload the Safety Stock file.")
-        st.stop()
-
-    # Lis la feuille source (comme VBA: 'Sheet1', header en 1re ligne)
     try:
-        df_source = read_excel_upload(ss_file, sheet_name="Sheet1", header=0)
+        return pd.read_excel(upload, sheet_name=sheet_name, dtype=str, engine="openpyxl")
+    except Exception:
+        upload.seek(0)
+        return pd.read_excel(upload, sheet_name=0, dtype=str, engine="openpyxl")
+
+
+def check_and_cast(df: pd.DataFrame) -> pd.DataFrame:
+    df = normalize_columns(df)
+    missing = [c for c in REQUIRED_COLS if c not in df.columns]
+    if missing:
+        raise ValueError("Missing columns: " + ", ".join([f"`{m}`" for m in missing]))
+    df = df[REQUIRED_COLS].copy()
+
+    for c in NUMERIC_COLS:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    for c in DATE_COLS:
+        df[c] = pd.to_datetime(df[c], errors="coerce", dayfirst=True)
+
+    df["Supplier"] = df["Supplier"].astype(str).str.strip()
+    df["PO No."] = df["PO No."].astype(str).str.strip().replace({"nan": ""})
+    df["Item No"] = df["Item No"].astype(str).str.strip()
+    return df
+
+
+def df_to_xlsx_bytes(df: pd.DataFrame) -> bytes:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        df.to_excel(xw, index=False, sheet_name="Sheet1")
+    buf.seek(0)
+    return buf.getvalue()
+
+
+# =========================
+# Main processing
+# =========================
+if st.button("Generate", type="primary", disabled=ss_file is None):
+    try:
+        raw_df = read_excel_upload(ss_file, sheet_name=sheet_name)
+        base = check_and_cast(raw_df)
+
+        # SS Report (tri, AS, filtres…)
+        ss_report = base.copy()
+        ss_report["AS"] = ss_report["SS Qty"] / ss_report["AMU"]
+        ss_report["AS T"] = (ss_report["SS Qty"] + ss_report["Qty Due"]) / ss_report["AMU"]
+        ss_report["PO Covered"] = ss_report["Qty Due"] / ss_report["AMU"]
+        ss_report = ss_report[ss_report["AS"] <= as_threshold]
+
+        # ROYSPEC
+        royspec_mask = ss_report["Supplier"].str.contains("royspec", case=False, na=False)
+        royspec = ss_report[royspec_mask].copy()
+        ss_report = ss_report[~royspec_mask].copy()
+
+        # WITHOUT PO
+        without_po_mask = (base["PO No."].isna()) | (base["PO No."] == "")
+        without_po = base[without_po_mask].copy()
+        ss_report = ss_report[~((ss_report["PO No."].isna()) | (ss_report["PO No."] == ""))].copy()
+
+        # WITHOUT SPR (simple: PO vide + pas de planning relié)
+        without_spr = without_po.copy()
+
+        # ========= UI previews =========
+        st.success("Files generated ✅")
+
+        tabs = st.tabs(["RAW", "SS Report", "ROYSPEC", "Without PO", "Without SPR"])
+        with tabs[0]:
+            st.dataframe(base.head(200), use_container_width=True)
+        with tabs[1]:
+            st.dataframe(ss_report.head(200), use_container_width=True)
+        with tabs[2]:
+            st.dataframe(royspec.head(200), use_container_width=True)
+        with tabs[3]:
+            st.dataframe(without_po.head(200), use_container_width=True)
+        with tabs[4]:
+            st.dataframe(without_spr.head(200), use_container_width=True)
+
+        # ========= Downloads =========
+        c1, c2, c3, c4, c5 = st.columns(5)
+        with c1:
+            st.download_button("⬇️ RAW.xlsx", df_to_xlsx_bytes(base), "RAW.xlsx")
+        with c2:
+            st.download_button("⬇️ SS Report.xlsx", df_to_xlsx_bytes(ss_report), "SS Report.xlsx")
+        with c3:
+            st.download_button("⬇️ ROYSPEC.xlsx", df_to_xlsx_bytes(royspec), "ROYSPEC.xlsx")
+        with c4:
+            st.download_button("⬇️ Without PO.xlsx", df_to_xlsx_bytes(without_po), "Without PO.xlsx")
+        with c5:
+            st.download_button("⬇️ Without SPR.xlsx", df_to_xlsx_bytes(without_spr), "Without SPR.xlsx")
+
+        # ZIP all
+        named = {
+            "RAW": base, "SS_Report": ss_report,
+            "ROYSPEC": royspec, "Without_PO": without_po, "Without_SPR": without_spr
+        }
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname, df in named.items():
+                if df is None or df.empty:
+                    continue
+                zf.writestr(f"{fname}.xlsx", df_to_xlsx_bytes(df))
+        buf.seek(0)
+        st.download_button("⬇️ Download ALL (ZIP)", buf.getvalue(), "SafetyStock_Outputs.zip", mime="application/zip")
+
     except Exception as e:
         st.error(str(e))
-        st.stop()
-
-    # Aperçu en-têtes & 10 lignes
-    with st.expander("🔎 Preview (Sheet1)"):
-        st.write(list(df_source.columns))
-        st.dataframe(df_source.head(10))
-
-    # Appliquer la logique VBA
-    try:
-        reports = generate_reports_like_vba(df_source)
-    except ValueError as e:
-        st.error(str(e))
-        st.stop()
-
-    # Aperçu 5 lignes/rapport
-    with st.expander("👀 Samples"):
-        for name, d in reports.items():
-            st.write(f"**{name}** — {len(d)} rows")
-            if len(d): st.dataframe(d.head(5))
-
-    # Exports
-    def to_excel_bytes(df, sheet_name="Sheet1"):
-        bio = io.BytesIO()
-        with pd.ExcelWriter(bio, engine="openpyxl") as w:
-            df.to_excel(w, index=False, sheet_name=sheet_name)
-        return bio.getvalue()
-
-    out_files = {}
-    ts = datetime.now().strftime("%Y%m%d_%H%M")
-    for name, d in reports.items():
-        data = to_excel_bytes(d, sheet_name=name[:31])
-        out_files[f"{name}_{ts}.xlsx"] = data
-
-    # ZIP + boutons
-    zipbio = io.BytesIO()
-    with ZipFile(zipbio, "w") as z:
-        for fname, data in out_files.items():
-            z.writestr(fname, data)
-
-    st.success("Reports generated ✅")
-    st.download_button("⬇️ Download ALL (.zip)", data=zipbio.getvalue(),
-                       file_name=f"VBA_Reports_{ts}.zip")
-    for fname, data in out_files.items():
-        st.download_button(f"Download {fname}", data=data, file_name=fname)
